@@ -132,13 +132,76 @@ def test_a_process_that_stands_still_for_many_versions_does_not_claim_to_know(
     assert len(documents(tmp_path)) == 8, "the old number is gone"
 
 
+def test_a_process_that_writes_slowly_knows_that_others_were_faster(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    slow, fast = FileStore(tmp_path), FileStore(tmp_path)
+    assert slow.save("key", "first", 0)
+    fsync = os.fsync
+
+    def late(file: int) -> None:
+        monkeypatch.setattr(os, "fsync", fsync)
+        for version in range(1, 12):
+            assert fast.save("key", f"fast{version}", version)
+        fsync(file)
+
+    monkeypatch.setattr(os, "fsync", late)
+    assert slow.save("key", "slow", 1) is False, "although the number 2 is free again"
+    assert slow.load("key") == ("fast11", 12)
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("is_made", [False, True], ids=["not linked", "linked all the same"])
+def test_a_file_that_windows_holds_for_a_moment_is_no_error(
+    is_made: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    store = FileStore(tmp_path)
+    assert store.save("key", "first", 0)
+    link, read_text = os.link, Path.read_text
+
+    def held_link(source: Any, target: Any) -> None:
+        monkeypatch.setattr(os, "link", link)
+        if is_made:
+            link(source, target)
+        raise PermissionError(13, "Access is denied")
+
+    def held_read(path: Path, *more: Any) -> str:
+        monkeypatch.setattr(Path, "read_text", read_text)
+        raise PermissionError(13, "Access is denied")
+
+    def held_unlink(*_: Any, **__: Any) -> None:
+        raise PermissionError(13, "The process cannot access the file")
+
+    monkeypatch.setattr(os, "link", held_link)
+    monkeypatch.setattr(Path, "read_text", held_read)
+    monkeypatch.setattr(Path, "unlink", held_unlink)
+    assert store.save("key", "second", 1) is True, "also when the temporary file cannot be removed"
+    assert store.load("key") == ("second", 2)
+    assert len(documents(tmp_path)) == 2
+
+
+def test_a_permission_that_is_missing_on_windows_is_an_error_with_advice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def denied(*_: Any) -> None:
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(os, "link", denied)
+    with pytest.raises(OSError, match=r"choose another directory with FileStore.*Access is denied"):
+        FileStore(tmp_path).save("key", "x", 0)
+    assert not list(tmp_path.glob("*.tmp"))
+
+
 def test_a_directory_that_cannot_be_used_sends_nothing_and_says_what_to_do(servers: Servers, tmp_path: Path) -> None:
     server = servers.vendor(BREVO_OK)
     (tmp_path / "file").touch()
     locked = tmp_path / "locked"
     locked.mkdir(mode=0o500)
-    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
-    for root in (tmp_path / "file" / "x", *(() if is_root else (locked, locked / "x"))):
+    # Windows has no such modes, and nothing is locked for root.
+    is_locked = sys.platform != "win32" and os.geteuid() != 0
+    for root in (tmp_path / "file" / "x", *((locked, locked / "x") if is_locked else ())):
         with pytest.raises(
             MailculvertError, match=r"choose another directory with FileStore\(\.\.\.\), or a"
         ) as caught:

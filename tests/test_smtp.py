@@ -238,7 +238,12 @@ def test_a_server_that_replies_byte_by_byte_does_not_stretch_the_time(stage: str
         if stage == "DOT":
             for reply in (b"220 a", b"250 a", b"250 a", b"250 a", b"354 a"):
                 connection.sendall(reply + b"\r\n")
-                connection.recv(65536)
+                content = connection.recv(65536)
+            # The dot comes by itself. An answer before it would mean that the message was not handed over.
+            while not content.endswith(b"\r\n.\r\n"):
+                more = connection.recv(65536)
+                assert more, "closed before the dot"
+                content += more
         connection.sendall(b"220-")
         while True:
             connection.sendall(b"x")
