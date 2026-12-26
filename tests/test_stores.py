@@ -87,9 +87,9 @@ def test_only_the_owner_reads_the_files_git_does_not_see_them_and_old_ones_go_aw
     fresh.touch()
     os.utime(stale, (0, 0))
     store = FileStore(root)
-    for version in range(20):
+    for version in range(40):
         assert store.save("key", "1", version)
-    assert len(documents(root)) == 8
+    assert len(documents(root)) == 32
     assert {mode(path) for path in documents(root)} == {0o600}
     assert (root / ".gitignore").read_text() == "*\n"
     assert list(root.glob("*.tmp")) == [fresh]
@@ -119,7 +119,7 @@ def test_a_process_that_stands_still_for_many_versions_does_not_claim_to_know(
         monkeypatch.setattr(os, "link", link)
         if first == 2:
             link(source, target)
-        for version in range(first, 12):
+        for version in range(first, 40):
             assert fast.save("key", f"fast{version}", version)
         if first == 1:
             link(source, target)
@@ -127,9 +127,9 @@ def test_a_process_that_stands_still_for_many_versions_does_not_claim_to_know(
     monkeypatch.setattr(os, "link", late)
     with pytest.raises(OSError, match="nobody knows whether this change counted"):
         slow.save("key", "slow", 1)
-    assert slow.load("key") == ("fast11", 12)
-    assert slow.save("key", "next", 12)
-    assert len(documents(tmp_path)) == 8, "the old number is gone"
+    assert slow.load("key") == ("fast39", 40)
+    assert slow.save("key", "next", 40)
+    assert len(documents(tmp_path)) == 32, "the old number is gone"
 
 
 def test_a_process_that_writes_slowly_knows_that_others_were_faster(
@@ -141,13 +141,13 @@ def test_a_process_that_writes_slowly_knows_that_others_were_faster(
 
     def late(file: int) -> None:
         monkeypatch.setattr(os, "fsync", fsync)
-        for version in range(1, 12):
+        for version in range(1, 40):
             assert fast.save("key", f"fast{version}", version)
         fsync(file)
 
     monkeypatch.setattr(os, "fsync", late)
     assert slow.save("key", "slow", 1) is False, "although the number 2 is free again"
-    assert slow.load("key") == ("fast11", 12)
+    assert slow.load("key") == ("fast39", 40)
     assert not list(tmp_path.glob("*.tmp"))
 
 

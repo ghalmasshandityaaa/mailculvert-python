@@ -59,8 +59,9 @@ class MemoryStore:
 
 # Files ---------------------------------------------------------------------------------
 
-# How many versions of a document stay on the disk.
-_KEPT = 8
+# How many versions of a document stay on the disk. Others can save more than a few while a process stands still for a
+# moment, above all on Windows.
+_KEPT = 32
 _LEFT_OVER = 3600
 # How long Windows may refuse a file before that is an error.
 _PATIENCE = 1.0
@@ -108,8 +109,8 @@ class FileStore:
             _sync_directory(self._root)
             # This process stood still while others went on. Either they built on this version, or its number was free
             # again and nobody will read it. Nothing here tells which, and `False` could count a change twice.
-            if versions[0] - version >= _KEPT:
-                raise OSError("others were so fast that nobody knows whether this change counted")
+            if (ahead := versions[0] - version) >= _KEPT:
+                raise OSError(f"others saved {ahead} versions meanwhile: nobody knows whether this change counted")
             for old in versions:
                 if old <= version - _KEPT:
                     # It has been saved, so nothing here may fail. Windows keeps a file that somebody reads.
