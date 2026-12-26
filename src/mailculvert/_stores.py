@@ -13,9 +13,11 @@ import uuid
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, closing, contextmanager, suppress
 from pathlib import Path
-from typing import Any, Protocol, TypeAlias
+from typing import Any, Protocol, TypeAlias, TypeVar
 
 from ._errors import MailculvertError
+
+T = TypeVar("T")
 
 
 class Store(Protocol):
@@ -60,6 +62,8 @@ class MemoryStore:
 # How many versions of a document stay on the disk.
 _KEPT = 8
 _LEFT_OVER = 3600
+# How long Windows may refuse a file before that is an error.
+_PATIENCE = 1.0
 _OUR_FILE = re.compile(r"[0-9a-f]{64}\.(?:[0-9]+\.json|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp)")
 
 
@@ -83,14 +87,7 @@ class FileStore:
 
     def load(self, key: str) -> tuple[str, int] | None:
         with self._explained():
-            name = _name_of(key)
-            while versions := self._versions(name):
-                try:
-                    text = self._path(name, versions[0]).read_text("utf-8")
-                except FileNotFoundError:
-                    continue  # Several newer versions came between the two steps.
-                return _value_of(text, key, versions[0]), versions[0]
-            return None
+            return _patiently(lambda: self._load(key))
 
     def save(self, key: str, value: str, expected_version: int) -> bool:
         with self._explained():
@@ -98,15 +95,17 @@ class FileStore:
             if max(self._versions(name), default=0) != expected_version:
                 return False
             temporary = self._root / f"{name}.{uuid.uuid4()}.tmp"
+            text = json.dumps({"key": key, "version": version, "value": value})
             try:
-                _write(temporary, json.dumps({"key": key, "version": version, "value": value}))
-                os.link(temporary, self._path(name, version))
-            except FileExistsError:
-                return False
+                _patiently(lambda: _write(temporary, text))
+                if not _patiently(lambda: self._link(temporary, name, version)):
+                    return False
+                versions = self._versions(name)
             finally:
-                temporary.unlink(missing_ok=True)
+                # It may have been saved, so this may not fail. What stays is removed as a left-over.
+                with suppress(OSError):
+                    _patiently(lambda: temporary.unlink(missing_ok=True))
             _sync_directory(self._root)
-            versions = self._versions(name)
             # This process stood still while others went on. Either they built on this version, or its number was free
             # again and nobody will read it. Nothing here tells which, and `False` could count a change twice.
             if versions[0] - version >= _KEPT:
@@ -117,6 +116,28 @@ class FileStore:
                     with suppress(OSError):
                         self._path(name, old).unlink()
             return True
+
+    def _load(self, key: str) -> tuple[str, int] | None:
+        name = _name_of(key)
+        while versions := self._versions(name):
+            try:
+                text = self._path(name, versions[0]).read_text("utf-8")
+            except FileNotFoundError:
+                continue  # Several newer versions came between the two steps.
+            return _value_of(text, key, versions[0]), versions[0]
+        return None
+
+    def _link(self, temporary: Path, name: str, version: int) -> bool:
+        # Asked again right before the link: writing the file can take so long that others are many versions ahead,
+        # and then the number is free again.
+        if max(self._versions(name), default=0) != version - 1:
+            # A link that was refused can have been made all the same.
+            return temporary.stat().st_nlink > 1
+        try:
+            os.link(temporary, self._path(name, version))
+        except FileExistsError:
+            return False
+        return True
 
     @contextmanager
     def _explained(self) -> Iterator[None]:
@@ -141,8 +162,8 @@ class FileStore:
                 _write(self._root / ".gitignore", "*\n")
         for file in files:
             if file.endswith(".tmp") and _OUR_FILE.fullmatch(file):
-                # Of a process that was killed. Another one may be removing it as well.
-                with suppress(FileNotFoundError):
+                # Of a process that was killed. Another one may be removing it as well, or hold it on Windows.
+                with suppress(OSError):
                     if time.time() - (self._root / file).stat().st_mtime > _LEFT_OVER:
                         (self._root / file).unlink()
         self._is_open = True
@@ -168,6 +189,22 @@ def _value_of(text: str, key: str, version: int) -> str:
             case {"key": found, "version": number, "value": str(value)} if (found, number) == (key, version):
                 return value
     raise OSError("a file is damaged")
+
+
+def _patiently(step: Callable[[], T]) -> T:
+    """Repeats a step that Windows refuses.
+
+    It denies access to a file, or to its name, for as long as another process is deleting or reading it, and virus
+    scanners read every new file. That looks like a missing permission, which is only one if it stays.
+    """
+    until = time.monotonic() + _PATIENCE
+    while True:
+        try:
+            return step()
+        except PermissionError:
+            if sys.platform != "win32" or time.monotonic() >= until:
+                raise
+        time.sleep(0.01)
 
 
 def _write(path: Path, text: str) -> None:
